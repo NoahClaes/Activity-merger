@@ -59,22 +59,51 @@ export function fileSpan(file) {
 }
 
 // ---------------------------------------------------------------- defaults
-/** For each stream, the file with the most samples of it (or null). */
-export function defaultSources(files) {
+const OVERLAP_TOLERANCE = 60; // seconds two files may overlap and still count as "after each other"
+
+function overlaps(a, b) {
+  const sa = fileSpan(a);
+  const sb = fileSpan(b);
+  return Math.min(sa.end, sb.end) - Math.max(sa.start, sb.start) > OVERLAP_TOLERANCE;
+}
+
+/** Normalise a source entry (older configs used a single id) to a list of ids. */
+export const toList = (v) => (Array.isArray(v) ? v : v == null ? [] : [v]);
+
+/**
+ * For each stream, the file with the most samples of it, plus every other file
+ * with that stream that covers a different part of the workout (e.g. two
+ * separate MyWhoosh sessions next to one long watch recording).
+ * `current` (optional) keeps existing choices and only adds non-overlapping files.
+ */
+export function defaultSources(files, current = {}) {
   const out = {};
   for (const key of STREAM_KEYS) {
-    let best = null;
-    let bestCount = 0;
-    for (const f of files) {
-      const c = f.activity.streamCounts[key];
-      if (c > bestCount) {
-        best = f.id;
-        bestCount = c;
-      }
+    const byCount = files.filter((f) => f.activity.streamCounts[key] > 0).sort((a, b) => b.activity.streamCounts[key] - a.activity.streamCounts[key]);
+    const chosen = toList(current[key]).map((id) => files.find((f) => f.id === id)).filter(Boolean);
+    if (!chosen.length && byCount.length) chosen.push(byCount[0]);
+    for (const f of byCount) {
+      if (!chosen.includes(f) && chosen.every((c) => !overlaps(c, f))) chosen.push(f);
     }
-    out[key] = best;
+    out[key] = files.filter((f) => chosen.includes(f)).map((f) => f.id);
   }
   return out;
+}
+
+/** Files that carry the workout itself: the sources of power, speed, distance, position, cadence. */
+export function mainFiles(files, sources) {
+  for (const keys of [['power', 'speed', 'distance', 'position', 'cadence'], Object.keys(sources)]) {
+    const ids = new Set(keys.flatMap((k) => toList(sources[k])));
+    const list = files.filter((f) => ids.has(f.id));
+    if (list.length) return list;
+  }
+  return files.slice(0, 1);
+}
+
+export function unionSpan(files) {
+  if (!files.length) return null;
+  const spans = files.map(fileSpan);
+  return { start: Math.min(...spans.map((s) => s.start)), end: Math.max(...spans.map((s) => s.end)) };
 }
 
 export function rangePreset(files, preset) {
@@ -92,13 +121,23 @@ export function rangePreset(files, preset) {
   return f ? fileSpan(f) : null;
 }
 
-/** Which file is the source of `key` at time T, taking overrides into account. */
-export function sourceAt(config, key, T) {
-  let src = config.sources[key] ?? null;
+/** The files `key` may come from at time T (in priority order), taking overrides into account. */
+export function sourcesAt(config, key, T) {
+  let src = toList(config.sources[key]);
   for (const o of config.overrides) {
-    if (o.stream === key && T >= o.from && T <= o.to) src = o.fileId;
+    if (o.stream === key && T >= o.from && T <= o.to) src = toList(o.fileId);
   }
   return src;
+}
+
+/** First of the given files (in table order) with a value at T: { id, v } or null. */
+function pick(config, ids, key, T) {
+  for (const f of config.files) {
+    if (!ids.includes(f.id)) continue;
+    const v = sampleAt(f, key, T, config.maxGap);
+    if (v != null) return { id: f.id, v };
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------- merge
@@ -123,8 +162,7 @@ export function mergeActivities(config) {
     const rec = { t: T };
     for (const key of STREAM_KEYS) {
       if (key === 'distance') continue;
-      const src = byId[sourceAt(config, key, T)];
-      const v = src ? sampleAt(src, key, T, maxGap) : null;
+      const v = pick(config, sourcesAt(config, key, T), key, T)?.v ?? null;
       if (key === 'position') {
         rec.lat = v ? v[0] : null;
         rec.lon = v ? v[1] : null;
@@ -134,15 +172,16 @@ export function mergeActivities(config) {
     }
 
     // Distance is accumulated so switching sources or gaps never makes it jump.
-    const dSrcId = sourceAt(config, 'distance', T);
-    const dSrc = byId[dSrcId];
-    const raw = dSrc ? sampleAt(dSrc, 'distance', T, maxGap) : null;
+    const dIds = sourcesAt(config, 'distance', T);
+    const got = pick(config, dIds, 'distance', T);
+    const dSrcId = got?.id ?? null;
+    const raw = got?.v ?? null;
     let delta = null;
     if (raw != null && prevRawDist != null && prevDistSrc === dSrcId) {
       delta = Math.min(Math.max(0, raw - prevRawDist), 60);
     } else if (rec.speed != null) {
       delta = rec.speed;
-    } else if (rec.lat != null && prevPos && dSrcId == null) {
+    } else if (rec.lat != null && prevPos && dIds.length === 0) {
       delta = Math.min(haversine(prevPos[0], prevPos[1], rec.lat, rec.lon), 60);
     }
     if (records.length && delta != null) {
@@ -159,14 +198,17 @@ export function mergeActivities(config) {
     if (hasData) records.push(rec);
   }
 
-  // Laps: boundaries taken from the chosen file, clipped to the range.
+  // Laps: boundaries taken from the chosen file(s), clipped to the range. With
+  // several files, each file's start also begins a new lap.
   let laps = [];
-  const lapFile = byId[config.lapSource];
-  if (lapFile && lapFile.activity.laps.length > 1) {
-    const starts = lapFile.activity.laps
-      .map((l) => Math.round(l.start + lapFile.offset))
-      .filter((s) => s > start && s < end)
-      .sort((a, b) => a - b);
+  const lapFiles = toList(config.lapSource).map((id) => byId[id]).filter(Boolean);
+  const lapStarts = new Set();
+  for (const f of lapFiles) {
+    for (const l of f.activity.laps) lapStarts.add(Math.round(l.start + f.offset));
+    if (lapFiles.length > 1) lapStarts.add(Math.round(f.activity.start + f.offset));
+  }
+  const starts = [...lapStarts].filter((s) => s > start && s < end).sort((a, b) => a - b);
+  if (starts.length) {
     const bounds = [start, ...starts, end + 1];
     for (let i = 0; i < bounds.length - 1; i++) laps.push({ start: bounds[i], end: bounds[i + 1] - 1 });
   } else {

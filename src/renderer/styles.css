@@ -158,6 +158,8 @@ a { color: var(--accent); }
 .btn.primary:hover { filter: brightness(1.08); }
 .btn.on-header { background: rgba(255, 255, 255, 0.14); border-color: rgba(255, 255, 255, 0.35); color: #fff; }
 .btn.on-header:hover { background: rgba(255, 255, 255, 0.24); }
+#reset-btn { display: inline-flex; align-items: center; gap: 6px; }
+.btn.on-header:disabled { opacity: 0.45; }
 .btn.export { background: #fff; color: var(--header-from); border-color: #fff; font-weight: 700; }
 .btn.export:hover { filter: brightness(0.96); }
 .btn.export:disabled { opacity: 0.6; }

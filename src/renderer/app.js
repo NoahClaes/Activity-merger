@@ -1,7 +1,7 @@
 import uPlot from 'uplot';
 import { parseActivity } from '../core/parse.js';
 import { STREAMS, streamByKey, hasStream } from '../core/streams.js';
-import { mergeActivities, defaultSources, rangePreset, autoAlign, computeStats, sampleAt, fileSpan, sourceAt } from '../core/merge.js';
+import { mergeActivities, defaultSources, rangePreset, autoAlign, computeStats, sampleAt, fileSpan, sourcesAt, mainFiles, unionSpan, toList } from '../core/merge.js';
 import { toFit, toTcx, toGpx, SPORTS, sportFromActivity } from '../core/export.js';
 import { adjustRecords, buildSummary } from '../core/overrides.js';
 import { deviceCatalog, findDevice } from '../core/devices.js';
@@ -164,19 +164,22 @@ function primaryFile() {
   if (!state.files.length) return null;
   const counts = new Map(state.files.map((f) => [f.id, 0]));
   for (const k of ['power', 'speed', 'distance', 'position', 'cadence', 'hr', 'alt']) {
-    const id = state.sources[k];
-    if (counts.has(id)) counts.set(id, counts.get(id) + (k === 'power' || k === 'position' ? 1.5 : 1));
+    for (const id of toList(state.sources[k])) {
+      if (counts.has(id)) counts.set(id, counts.get(id) + (k === 'power' || k === 'position' ? 1.5 : 1));
+    }
   }
   return [...state.files].sort((a, b) => counts.get(b.id) - counts.get(a.id))[0];
 }
 
 function currentRange() {
   if (state.rangeMode === 'custom' && state.customRange) return state.customRange;
-  if (state.rangeMode === 'auto') return rangePreset(state.files, primaryFile()?.id);
-  return rangePreset(state.files, state.rangeMode) ?? rangePreset(state.files, primaryFile()?.id);
+  const main = unionSpan(mainFiles(state.files, state.sources));
+  if (state.rangeMode === 'auto') return main;
+  return rangePreset(state.files, state.rangeMode) ?? main;
 }
 
-const lapSourceId = () => (state.lapSource === 'auto' ? primaryFile()?.id : state.lapSource);
+const mainNames = () => mainFiles(state.files, state.sources).map((f) => f.activity.name).join(' + ');
+const lapSourceId = () => (state.lapSource === 'auto' ? mainFiles(state.files, state.sources).map((f) => f.id) : state.lapSource);
 
 function mergeConfig() {
   return { files: state.files, sources: state.sources, overrides: state.overrides, range: currentRange(), maxGap: state.maxGap, lapSource: lapSourceId() };
@@ -231,13 +234,12 @@ async function addFiles(list) {
     }
   }
   if (!added) return;
-  const defaults = defaultSources(state.files);
-  for (const s of STREAMS) {
-    if (state.sources[s.key] == null || !fileById(state.sources[s.key])) state.sources[s.key] = defaults[s.key];
-  }
+  // Keep existing choices; add new files where they cover a different part of the workout.
+  state.sources = defaultSources(state.files, state.sources);
   if (!state.sport) state.sport = sportFromActivity(primaryFile().activity);
-  if (state.files.length >= 2 && !rangePreset(state.files, 'overlap')) {
-    toast('Some of these files do not overlap in time. Check that they are recordings of the same workout, or shift one with its time shift.', 'warn', 8000);
+  const all = rangePreset(state.files, 'all');
+  if (state.files.length >= 2 && all.end - all.start > 24 * 3600) {
+    toast('Some of these files are more than a day apart. Check that they are recordings of the same workout, or shift one with its time shift.', 'warn', 8000);
   }
   render();
 }
@@ -253,11 +255,23 @@ async function openDialog() {
   else $('file-input').click();
 }
 
+function startOver() {
+  if (!state.files.length) return;
+  if (!window.confirm('Remove all files and start over?')) return;
+  Object.assign(state, {
+    tab: 'files', files: [], sources: {}, overrides: [], rangeMode: 'auto', customRange: null, maxGap: 10, lapSource: 'auto',
+    sport: null, selection: null, view: null, merged: null,
+    device: 'auto', serial: '', software: '', randomizeId: true, ovOpen: false, ov: {}, distUnit: 'km', elevUnit: 'm', powerAdjustMode: 'percent',
+  });
+  toast('Cleared. Add new files to start again.', 'ok');
+  render();
+}
+
 function removeFile(id) {
   state.files = state.files.filter((f) => f.id !== id);
   state.overrides = state.overrides.filter((o) => o.fileId !== id);
-  const defaults = defaultSources(state.files);
-  for (const s of STREAMS) if (state.sources[s.key] === id) state.sources[s.key] = defaults[s.key];
+  const kept = Object.fromEntries(STREAMS.map((s) => [s.key, toList(state.sources[s.key]).filter((x) => x !== id)]));
+  state.sources = defaultSources(state.files, kept);
   if (state.rangeMode === id) state.rangeMode = 'auto';
   if (state.lapSource === id) state.lapSource = 'auto';
   if (!state.files.length) Object.assign(state, { sources: {}, sport: null, selection: null, view: null, rangeMode: 'auto', customRange: null, tab: 'files' });
@@ -296,7 +310,8 @@ function streamHint(f, key) {
 function streamList(f) {
   const a = f.activity;
   const items = STREAMS.filter((s) => hasStream(a, s.key)).map((s) => {
-    const checked = state.sources[s.key] === f.id;
+    const list = toList(state.sources[s.key]);
+    const checked = list.includes(f.id);
     const id = `cb-${f.id}-${s.key}`;
     return h(
       'label',
@@ -306,7 +321,9 @@ function streamList(f) {
         id,
         checked,
         onchange: (e) => {
-          state.sources[s.key] = e.target.checked ? f.id : null;
+          const next = e.target.checked ? [...list, f.id] : list.filter((x) => x !== f.id);
+          // keep table order: higher rows win where ticked files overlap
+          state.sources[s.key] = state.files.map((x) => x.id).filter((x) => next.includes(x));
           render();
         },
       }),
@@ -370,7 +387,7 @@ function filesTable() {
     h(
       'table',
       { class: 'files' },
-      h('thead', {}, h('tr', {}, h('th', {}, 'File #'), h('th', {}, 'File'), h('th', {}, 'Device'), h('th', {}, 'Type · Sport'), h('th', {}, 'Data streams', h('small', {}, ' tick the data to use from each file')), h('th', {}))),
+      h('thead', {}, h('tr', {}, h('th', {}, 'File #'), h('th', {}, 'File'), h('th', {}, 'Device'), h('th', {}, 'Type · Sport'), h('th', {}, 'Data streams', h('small', {}, ' tick the data to use; tick it in several files to combine them (higher row wins where they overlap)')), h('th', {}))),
       h('tbody', {}, state.files.map(fileRow))
     ),
     h('button', { class: 'add-row', onclick: openDialog }, '+ Add another file')
@@ -402,7 +419,7 @@ function exceptionsCard() {
 function rangeCard() {
   const range = currentRange();
   const opts = [
-    ['auto', `Main file (${primaryFile()?.activity.name ?? '–'})`],
+    ['auto', `Main file${mainFiles(state.files, state.sources).length > 1 ? 's' : ''} (${mainNames() || '–'})`],
     ['overlap', 'Where all files overlap'],
     ['all', 'Everything in all files'],
     ...state.files.map((f) => [f.id, f.activity.name]),
@@ -446,7 +463,7 @@ function optionsCard() {
     h('p', { class: 'hint' }, 'Watches often record every few seconds; short gaps are filled smoothly.'),
     h('div', { class: 'field' }, h('label', {}, 'Laps'),
       h('select', { 'aria-label': 'Laps', onchange: (e) => { state.lapSource = e.target.value; render(); } },
-        h('option', { value: 'auto', selected: state.lapSource === 'auto' }, 'From main file'),
+        h('option', { value: 'auto', selected: state.lapSource === 'auto' }, `From main file${mainFiles(state.files, state.sources).length > 1 ? 's' : ''}`),
         state.files.map((f) => h('option', { value: f.id, selected: state.lapSource === f.id }, `${f.activity.name} (${f.activity.laps.length || 1})`)),
         h('option', { value: 'single', selected: state.lapSource === 'single' }, 'One lap for everything')))
   );
@@ -570,7 +587,7 @@ function coverageWarnings(m) {
   const notes = [];
   const n = m.records.length;
   for (const key of ['hr', 'power', 'cadence']) {
-    if (!state.sources[key] && !state.overrides.some((o) => o.stream === key && o.fileId)) continue;
+    if (!toList(state.sources[key]).length && !state.overrides.some((o) => o.stream === key && o.fileId)) continue;
     const have = m.records.filter((r) => r[key] != null).length;
     if (have < n * 0.95) notes.push(`${streamByKey(key).label} is missing for ${fmtDuration(n - have)} of the activity.`);
   }
@@ -675,10 +692,11 @@ function renderCharts() {
     data.push(xs.map((t) => { const r = mergedByT.get(t); return r?.[s.key] == null ? null : disp(r[s.key]); }));
     series.push({ label: 'Result', stroke: color, width: 2, fill: color + '1f', points: { show: false } });
 
-    const src = sourceAt(mergeConfig(), s.key, range.start);
+    const srcs = toList(state.sources[s.key]);
     const wrap = h('div', { class: 'chart', style: `--c:${color}` },
       h('div', { class: 'chart-title' }, h('span', { class: 'chart-dot' }), s.label, h('small', {}, s.unit),
-        h('span', { class: 'chart-src' }, 'from ', h('span', { class: 'swatch', style: `background:${fileById(src)?.color ?? 'transparent'}` }), fileName(src))));
+        h('span', { class: 'chart-src' }, 'from ',
+          srcs.length ? srcs.flatMap((id, i) => [i ? ' + ' : '', h('span', { class: 'swatch', style: `background:${fileById(id)?.color}` }), ' ', fileName(id)]) : 'None')));
     host.append(wrap);
 
     const u = new uPlot(
@@ -786,6 +804,7 @@ function render() {
     state.merged = null;
   }
   $('export-btn').disabled = !state.merged?.records.length;
+  $('reset-btn').disabled = !state.files.length;
   for (const t of document.querySelectorAll('.tab')) {
     const on = t.dataset.tab === state.tab;
     t.classList.toggle('active', on);
@@ -800,6 +819,7 @@ function render() {
 
 // ---------------------------------------------------------------- wiring
 $('open-btn').addEventListener('click', openDialog);
+$('reset-btn').addEventListener('click', startOver);
 $('export-btn').addEventListener('click', exportFile);
 for (const t of document.querySelectorAll('.tab')) t.addEventListener('click', () => setTab(t.dataset.tab));
 for (const b of document.querySelectorAll('[data-theme-choice]')) b.addEventListener('click', () => setTheme(b.dataset.themeChoice));

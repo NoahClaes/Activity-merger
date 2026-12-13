@@ -30,9 +30,9 @@ for (let s = 0; s <= DURATION + 600; s++) {
   hrSeries.push(hr + (rand() - 0.5) * 2);
 }
 
-function zwift({ withHr = false, name = 'zwift.fit', start = START + 120 } = {}) {
+function zwift({ withHr = false, name = 'zwift.fit', start = START + 120, from = 0, to = DURATION, manufacturer = 'zwift' } = {}) {
   const enc = new Encoder();
-  enc.onMesg(M.FILE_ID, { type: 'activity', manufacturer: 'zwift', product: 0, serialNumber: 1234, timeCreated: new Date(start * 1000) });
+  enc.onMesg(M.FILE_ID, { type: 'activity', manufacturer, product: 0, serialNumber: 1234, timeCreated: new Date((start + from) * 1000) });
   enc.onMesg(M.EVENT, { timestamp: new Date(start * 1000), event: 'timer', eventType: 'start' });
   let dist = 0;
   let lat = -11.64;
@@ -41,7 +41,9 @@ function zwift({ withHr = false, name = 'zwift.fit', start = START + 120 } = {})
   for (let s = 0; s < DURATION; s++) {
     const p = powerAt(s);
     const speed = 6 + p / 40;
+    if (s === from) dist = 0;
     dist += speed;
+    if (s < from || s >= to) continue;
     lat += (speed / 111000) * Math.cos(s / 300);
     lon += (speed / 111000) * Math.sin(s / 300);
     const rec = {
@@ -56,6 +58,11 @@ function zwift({ withHr = false, name = 'zwift.fit', start = START + 120 } = {})
     };
     if (withHr) rec.heartRate = Math.round(hrSeries[s + 120]);
     enc.onMesg(M.RECORD, rec);
+  }
+  if (from !== 0 || to !== DURATION) {
+    enc.onMesg(M.SESSION, { messageIndex: 0, startTime: new Date((start + from) * 1000), timestamp: new Date((start + to - 1) * 1000), sport: 'cycling', subSport: 'virtualActivity', totalElapsedTime: to - from, event: 'session', eventType: 'stop' });
+    writeFileSync(join(out, name), enc.close());
+    return;
   }
   laps.forEach((l, i) => {
     const end = i + 1 < laps.length ? laps[i + 1] - 1 : DURATION - 1;
@@ -80,5 +87,8 @@ function watch() {
 zwift();
 // Same ride with HR but the device clock 7 s fast — for testing auto-align.
 zwift({ withHr: true, name: 'zwift-with-hr-clock-off.fit', start: START + 120 + 7 });
+// Two separate indoor sessions (e.g. MyWhoosh) during one long watch recording.
+zwift({ name: 'mywhoosh-part1.fit', from: 0, to: 1700, manufacturer: 'mywhoosh' });
+zwift({ name: 'mywhoosh-part2.fit', from: 1900, to: DURATION, manufacturer: 'mywhoosh' });
 watch();
 console.log('samples written to', out);

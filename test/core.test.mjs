@@ -36,10 +36,10 @@ test('parses FIT files', () => {
 
 test('default sources pick HR from the watch and the rest from Zwift', () => {
   const { sources } = zwiftPlusWatch();
-  assert.equal(sources.hr, 'w');
-  assert.equal(sources.power, 'z');
-  assert.equal(sources.position, 'z');
-  assert.equal(sources.temp, 'w');
+  assert.deepEqual(sources.hr, ['w']);
+  assert.deepEqual(sources.power, ['z']);
+  assert.deepEqual(sources.position, ['z']);
+  assert.deepEqual(sources.temp, ['w']);
 });
 
 test('merge fills HR every second from smart-recorded watch data', () => {
@@ -71,6 +71,7 @@ test('override: no HR for the first 10 minutes', () => {
 test('distance stays continuous when its source switches', () => {
   const cfg = zwiftPlusWatch();
   cfg.overrides = [{ stream: 'distance', fileId: null, from: cfg.range.start + 1000, to: cfg.range.start + 1100 }];
+  cfg.sources = { ...cfg.sources };
   const m = mergeActivities(cfg);
   for (let i = 1; i < m.records.length; i++) {
     const d = m.records[i].distance - m.records[i - 1].distance;
@@ -225,4 +226,54 @@ test('Garmin Connect GPX export gets a warning', () => {
   const gpx = '<?xml version="1.0"?><gpx creator="Garmin Connect" version="1.1" xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg><trkpt lat="50" lon="4"><time>2026-11-21T10:00:00Z</time></trkpt><trkpt lat="50.0001" lon="4"><time>2026-11-21T10:00:01Z</time></trkpt></trkseg></trk></gpx>';
   const a = parseActivity('a.gpx', new TextEncoder().encode(gpx));
   assert.match(a.warnings[0], /Export Original/);
+});
+
+// ---------------------------------------------------------------- several files per stream
+import { mainFiles, unionSpan } from '../src/core/merge.js';
+
+function twoSessionsPlusWatch() {
+  const files = [load('watch.fit', 'w'), load('mywhoosh-part1.fit', 'a'), load('mywhoosh-part2.fit', 'b')];
+  const sources = defaultSources(files);
+  const main = mainFiles(files, sources);
+  return { files, sources, overrides: [], range: unionSpan(main), maxGap: 10, lapSource: main.map((f) => f.id) };
+}
+
+test('two separate sessions are both selected for power', () => {
+  const { sources } = twoSessionsPlusWatch();
+  assert.deepEqual(sources.power, ['a', 'b']);
+  assert.deepEqual(sources.position, ['a', 'b']);
+  assert.deepEqual(sources.hr, ['w']);
+});
+
+test('merge takes power from whichever session covers each second', () => {
+  const cfg = twoSessionsPlusWatch();
+  const m = mergeActivities(cfg);
+  const at = (s) => m.records.find((r) => r.t === cfg.range.start + s);
+  assert.ok(at(100).power != null && at(100).hr != null);
+  assert.equal(at(1800).power, null, 'no power in the break between sessions');
+  assert.ok(at(1800).hr != null, 'watch heart rate continues in the break');
+  assert.ok(at(3000).power != null);
+  // distance keeps growing across the second session (which restarts at 0)
+  for (let i = 1; i < m.records.length; i++) assert.ok(m.records[i].distance >= m.records[i - 1].distance);
+  assert.ok(m.records.at(-1).distance > 35000, `distance ${m.records.at(-1).distance}`);
+  // the second session starts a new lap
+  assert.equal(m.laps.length, 2);
+});
+
+test('ticking an overlapping file adds it as a fallback in table order', () => {
+  const files = [load('zwift.fit', 'z'), load('zwift-with-hr-clock-off.fit', 'y')];
+  const sources = defaultSources(files);
+  assert.deepEqual(sources.power, ['z'], 'overlapping files are not added automatically');
+  const m = mergeActivities({ files, sources: { ...sources, power: ['z', 'y'] }, overrides: [], range: unionSpan(files), maxGap: 10 });
+  // y runs 7 s longer than z: those seconds come from y
+  assert.ok(m.records.at(-1).power != null);
+});
+
+test('adding a file later keeps choices and adds non-overlapping files', () => {
+  const w = load('watch.fit', 'w');
+  const a = load('mywhoosh-part1.fit', 'a');
+  const b = load('mywhoosh-part2.fit', 'b');
+  const first = defaultSources([w, a]);
+  const next = defaultSources([w, a, b], first);
+  assert.deepEqual(next.power, ['a', 'b']);
 });
